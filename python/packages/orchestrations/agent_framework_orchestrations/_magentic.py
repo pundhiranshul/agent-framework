@@ -1108,94 +1108,130 @@ class MagenticOrchestrator(BaseGroupChatOrchestrator):
         # Narrow optional context for the remainder of this method
         if self._magentic_context is None:
             raise RuntimeError("Context not initialized")
-        # Check limits first
-        within_limits = await self._check_within_limits_or_complete(
-            cast(WorkflowContext[Never, AgentResponse | AgentResponseUpdate], ctx)
-        )
-        if not within_limits:
-            return
 
-        self._magentic_context.round_count += 1
-        self._increment_round()
-        logger.debug(f"Magentic Orchestrator: Inner loop - round {self._round_index}")
+        consecutive_ledger_failures = 0
 
-        # Create progress ledger using the manager
-        try:
-            self._progress_ledger = await self._manager.create_progress_ledger(self._magentic_context.clone(deep=True))
-        except Exception as ex:
-            logger.warning(f"Magentic Orchestrator: Progress ledger creation failed, triggering reset: {ex}")
-            await self._reset_and_replan(ctx)
-            return
-
-        await ctx.add_event(
-            WorkflowEvent(
-                "magentic_orchestrator",
-                executor_id=self.id,
-                data=MagenticOrchestratorEvent(
-                    event_type=MagenticOrchestratorEventType.PROGRESS_LEDGER_UPDATED,
-                    content=self._progress_ledger,
-                ),
+        while True:
+            # Check limits first
+            within_limits = await self._check_within_limits_or_complete(
+                cast(WorkflowContext[Never, AgentResponse | AgentResponseUpdate], ctx)
             )
-        )
+            if not within_limits:
+                return
 
-        logger.debug(
-            f"Progress evaluation: satisfied={self._progress_ledger.is_request_satisfied.answer}, "
-            f"next={self._progress_ledger.next_speaker.answer}"
-        )
+            self._magentic_context.round_count += 1
+            self._increment_round()
+            logger.debug(f"Magentic Orchestrator: Inner loop - round {self._round_index}")
 
-        # Check for task completion
-        if self._progress_ledger.is_request_satisfied.answer:
-            logger.info("Magentic Orchestrator: Task completed")
-            await self._prepare_final_answer(cast(WorkflowContext[Never, AgentResponse | AgentResponseUpdate], ctx))
+            # Create progress ledger using the manager
+            try:
+                self._progress_ledger = await self._manager.create_progress_ledger(
+                    self._magentic_context.clone(deep=True)
+                )
+                consecutive_ledger_failures = 0
+            except Exception as ex:
+                consecutive_ledger_failures += 1
+                if consecutive_ledger_failures > 1:
+                    logger.error(
+                        f"Magentic Orchestrator: Progress ledger creation failed consecutively after reset: {ex}"
+                    )
+                    raise
+                logger.warning(f"Magentic Orchestrator: Progress ledger creation failed, triggering reset: {ex}")
+                if not await self._reset_and_replan(ctx):
+                    return
+                continue
+
+            await ctx.add_event(
+                WorkflowEvent(
+                    "magentic_orchestrator",
+                    executor_id=self.id,
+                    data=MagenticOrchestratorEvent(
+                        event_type=MagenticOrchestratorEventType.PROGRESS_LEDGER_UPDATED,
+                        content=self._progress_ledger,
+                    ),
+                )
+            )
+
+            logger.debug(
+                f"Progress evaluation: satisfied={self._progress_ledger.is_request_satisfied.answer}, "
+                f"next={self._progress_ledger.next_speaker.answer}"
+            )
+
+            # Check for task completion
+            if self._progress_ledger.is_request_satisfied.answer:
+                logger.info("Magentic Orchestrator: Task completed")
+                await self._prepare_final_answer(cast(WorkflowContext[Never, AgentResponse | AgentResponseUpdate], ctx))
+                return
+
+            # Check for stalling or looping
+            if not self._progress_ledger.is_progress_being_made.answer or self._progress_ledger.is_in_loop.answer:
+                self._magentic_context.stall_count += 1
+            else:
+                self._magentic_context.stall_count = max(0, self._magentic_context.stall_count - 1)
+
+            if self._magentic_context.stall_count > self._manager.max_stall_count:
+                logger.debug(
+                    f"Magentic Orchestrator: Stalling detected after {self._magentic_context.stall_count} rounds"
+                )
+                if not await self._reset_and_replan(ctx):
+                    return
+                continue
+
+            # Determine the next speaker and instruction
+            next_speaker = self._progress_ledger.next_speaker.answer
+            if not isinstance(next_speaker, str):
+                # Fallback to first participant if ledger returns non-string
+                logger.warning("Next speaker answer was not a string; selecting first participant as fallback")
+                next_speaker = next(iter(self._participant_registry.participants.keys()))
+            instruction = self._progress_ledger.instruction_or_question.answer
+
+            if next_speaker not in self._participant_registry.participants:
+                logger.warning(f"Invalid next speaker: {next_speaker}")
+                await self._prepare_final_answer(cast(WorkflowContext[Never, AgentResponse | AgentResponseUpdate], ctx))
+                return
+
+            # Add instruction to conversation (assistant guidance)
+            instruction_msg = Message(
+                role="assistant",
+                contents=[str(instruction)],
+                author_name=MAGENTIC_MANAGER_NAME,
+            )
+            self._magentic_context.chat_history.append(instruction_msg)
+
+            # Request specific agent to respond
+            logger.debug(f"Magentic Orchestrator: Requesting {next_speaker} to respond")
+            await self._send_request_to_participant(
+                next_speaker,
+                cast(WorkflowContext[AgentExecutorRequest | GroupChatRequestMessage], ctx),
+                additional_instruction=str(instruction),
+            )
             return
-
-        # Check for stalling or looping
-        if not self._progress_ledger.is_progress_being_made.answer or self._progress_ledger.is_in_loop.answer:
-            self._magentic_context.stall_count += 1
-        else:
-            self._magentic_context.stall_count = max(0, self._magentic_context.stall_count - 1)
-
-        if self._magentic_context.stall_count > self._manager.max_stall_count:
-            logger.debug(f"Magentic Orchestrator: Stalling detected after {self._magentic_context.stall_count} rounds")
-            await self._reset_and_replan(ctx)
-            return
-
-        # Determine the next speaker and instruction
-        next_speaker = self._progress_ledger.next_speaker.answer
-        if not isinstance(next_speaker, str):
-            # Fallback to first participant if ledger returns non-string
-            logger.warning("Next speaker answer was not a string; selecting first participant as fallback")
-            next_speaker = next(iter(self._participant_registry.participants.keys()))
-        instruction = self._progress_ledger.instruction_or_question.answer
-
-        if next_speaker not in self._participant_registry.participants:
-            logger.warning(f"Invalid next speaker: {next_speaker}")
-            await self._prepare_final_answer(cast(WorkflowContext[Never, AgentResponse | AgentResponseUpdate], ctx))
-            return
-
-        # Add instruction to conversation (assistant guidance)
-        instruction_msg = Message(
-            role="assistant",
-            contents=[str(instruction)],
-            author_name=MAGENTIC_MANAGER_NAME,
-        )
-        self._magentic_context.chat_history.append(instruction_msg)
-
-        # Request specific agent to respond
-        logger.debug(f"Magentic Orchestrator: Requesting {next_speaker} to respond")
-        await self._send_request_to_participant(
-            next_speaker,
-            cast(WorkflowContext[AgentExecutorRequest | GroupChatRequestMessage], ctx),
-            additional_instruction=str(instruction),
-        )
 
     async def _reset_and_replan(
         self,
         ctx: WorkflowContext[GroupChatWorkflowContextOutT, list[Message]],
-    ) -> None:
-        """Reset context and replan."""
+    ) -> bool:
+        """Reset context and replan.
+
+        Returns:
+            True if the inner loop should continue iterating, False if the workflow
+            terminated due to limits or paused for human plan review.
+        """
         if self._magentic_context is None:
             raise RuntimeError("Context not initialized")
+
+        hit_round_limit = self._max_rounds is not None and self._round_index >= self._max_rounds
+        hit_reset_limit = (
+            self._manager.max_reset_count is not None
+            and self._magentic_context.reset_count + 1 >= self._manager.max_reset_count
+        )
+        if hit_round_limit or hit_reset_limit:
+            if not hit_round_limit:
+                self._magentic_context.reset_count += 1
+            await self._check_within_limits_or_complete(
+                cast(WorkflowContext[Never, AgentResponse | AgentResponseUpdate], ctx)
+            )
+            return False
 
         logger.debug("Magentic Orchestrator: Resetting and replanning")
 
@@ -1220,12 +1256,10 @@ class MagenticOrchestrator(BaseGroupChatOrchestrator):
         # If a human must sign off, ask now and return. The response handler will resume.
         if self._require_plan_signoff:
             await self._send_plan_review_request(cast(WorkflowContext, ctx), is_stalled=True)
-            return
+            return False
 
         self._magentic_context.chat_history.append(self._task_ledger)
-
-        # Restart outer loop
-        await self._run_outer_loop(ctx)
+        return True
 
     async def _run_outer_loop(
         self,

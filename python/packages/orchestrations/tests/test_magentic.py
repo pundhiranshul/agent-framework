@@ -36,6 +36,8 @@ from agent_framework.orchestrations import (
     MagenticContext,
     MagenticManagerBase,
     MagenticOrchestrator,
+    MagenticOrchestratorEvent,
+    MagenticOrchestratorEventType,
     MagenticPlanReviewRequest,
     MagenticProgressLedger,
     MagenticProgressLedgerItem,
@@ -1614,6 +1616,163 @@ def test_extract_json_ignores_braces_inside_strings(text: str) -> None:
     from agent_framework_orchestrations._magentic import _extract_json  # type: ignore
 
     assert _extract_json(text)["is_request_satisfied"] is True
+
+
+class _CountingStallManager(NotProgressingManager):
+    """NotProgressingManager that counts replan and ledger calls."""
+
+    def __init__(
+        self,
+        *,
+        max_round_count: int | None = 10,
+        max_stall_count: int = 0,
+        max_reset_count: int | None = 1,
+    ) -> None:
+        super().__init__(
+            max_round_count=max_round_count,
+            max_stall_count=max_stall_count,
+            max_reset_count=max_reset_count,
+        )
+        self.replan_calls = 0
+        self.ledger_calls = 0
+
+    async def replan(self, magentic_context: MagenticContext) -> Message:
+        self.replan_calls += 1
+        return await super().replan(magentic_context)
+
+    async def create_progress_ledger(self, magentic_context: MagenticContext) -> MagenticProgressLedger:
+        self.ledger_calls += 1
+        return await super().create_progress_ledger(magentic_context)
+
+
+async def test_magentic_reset_limit_skips_replan_and_dead_end_plan_review():
+    """Hitting max_reset_count must terminate immediately without replanning or requesting plan review."""
+    manager = _CountingStallManager(max_round_count=10, max_stall_count=0, max_reset_count=1)
+    wf = MagenticBuilder(
+        participants=[DummyExec("agentA")],
+        manager=manager,
+        enable_plan_review=True,
+    ).build()
+
+    initial_req: WorkflowEvent | None = None
+    async for ev in wf.run("test reset limit with plan review", stream=True):
+        if ev.type == "request_info" and ev.request_type is MagenticPlanReviewRequest:
+            initial_req = ev
+    assert initial_req is not None and isinstance(initial_req.data, MagenticPlanReviewRequest)
+
+    events: list[WorkflowEvent] = []
+    async for ev in wf.run(stream=True, responses={initial_req.request_id: initial_req.data.approve()}):
+        events.append(ev)
+
+    stalled_reviews = [e for e in events if e.type == "request_info" and e.request_type is MagenticPlanReviewRequest]
+    replanned_events = [
+        e
+        for e in events
+        if e.type == "magentic_orchestrator"
+        and isinstance(e.data, MagenticOrchestratorEvent)
+        and e.data.event_type == MagenticOrchestratorEventType.REPLANNED
+    ]
+    output_event = next((e for e in events if e.type == "output"), None)
+
+    assert manager.replan_calls == 0
+    assert stalled_reviews == []
+    assert replanned_events == []
+    assert output_event is not None and isinstance(output_event.data, AgentResponseUpdate)
+    assert output_event.data.text == "Workflow terminated due to reaching maximum reset count."
+
+
+async def test_magentic_round_limit_skips_replan_on_stall():
+    """Stalling on the final allowed round must terminate without wasting a reset/replan."""
+    manager = _CountingStallManager(max_round_count=1, max_stall_count=0, max_reset_count=None)
+    wf = MagenticBuilder(participants=[DummyExec("agentA")], manager=manager).build()
+
+    events: list[WorkflowEvent] = []
+    async for ev in wf.run("test round limit on stall", stream=True):
+        events.append(ev)
+
+    replanned_events = [
+        e
+        for e in events
+        if e.type == "magentic_orchestrator"
+        and isinstance(e.data, MagenticOrchestratorEvent)
+        and e.data.event_type == MagenticOrchestratorEventType.REPLANNED
+    ]
+    output_event = next((e for e in events if e.type == "output"), None)
+
+    assert manager.replan_calls == 0
+    assert replanned_events == []
+    assert output_event is not None and isinstance(output_event.data, AgentResponseUpdate)
+    assert output_event.data.text == "Workflow terminated due to reaching maximum round count."
+
+
+async def test_magentic_persistent_progress_ledger_failure_raises_instead_of_recursing():
+    """Consecutive create_progress_ledger failures under default limits must re-raise instead of RecursionError."""
+
+    class AlwaysFailingLedgerManager(_CountingStallManager):
+        def __init__(self) -> None:
+            super().__init__(max_round_count=None, max_stall_count=3, max_reset_count=None)
+
+        async def create_progress_ledger(self, magentic_context: MagenticContext) -> MagenticProgressLedger:
+            self.ledger_calls += 1
+            raise RuntimeError("persistent progress ledger error")
+
+    manager = AlwaysFailingLedgerManager()
+    wf = MagenticBuilder(participants=[DummyExec("agentA")], manager=manager).build()
+
+    with pytest.raises(RuntimeError, match="persistent progress ledger error"):
+        async for _ in wf.run("test persistent ledger failure", stream=True):
+            pass
+
+    assert manager.ledger_calls == 2
+    assert manager.replan_calls == 1
+
+
+async def test_magentic_transient_progress_ledger_failure_recovers_after_reset():
+    """A single transient create_progress_ledger failure resets once and completes normally."""
+
+    class FlakyOnceLedgerManager(_CountingStallManager):
+        def __init__(self) -> None:
+            super().__init__(max_round_count=10, max_stall_count=3, max_reset_count=None)
+
+        async def create_progress_ledger(self, magentic_context: MagenticContext) -> MagenticProgressLedger:
+            self.ledger_calls += 1
+            if self.ledger_calls == 1:
+                raise ValueError("transient parse error")
+            return MagenticProgressLedger(
+                is_request_satisfied=MagenticProgressLedgerItem(reason="done", answer=True),
+                is_in_loop=MagenticProgressLedgerItem(reason="no", answer=False),
+                is_progress_being_made=MagenticProgressLedgerItem(reason="yes", answer=True),
+                next_speaker=MagenticProgressLedgerItem(reason="none", answer="agentA"),
+                instruction_or_question=MagenticProgressLedgerItem(reason="done", answer=""),
+            )
+
+    manager = FlakyOnceLedgerManager()
+    wf = MagenticBuilder(participants=[DummyExec("agentA")], manager=manager).build()
+
+    events: list[WorkflowEvent] = []
+    async for ev in wf.run("test transient ledger failure", stream=True):
+        events.append(ev)
+
+    output_event = next((e for e in events if e.type == "output"), None)
+    assert manager.ledger_calls == 2
+    assert manager.replan_calls == 1
+    assert output_event is not None and isinstance(output_event.data, AgentResponseUpdate)
+    assert output_event.data.text == "final"
+
+
+async def test_magentic_high_reset_limit_iterates_without_recursion_error():
+    """Repeated stall resets run iteratively in O(1) stack depth and reach high max_reset_count cleanly."""
+    manager = _CountingStallManager(max_round_count=500, max_stall_count=0, max_reset_count=300)
+    wf = MagenticBuilder(participants=[DummyExec("agentA")], manager=manager).build()
+
+    events: list[WorkflowEvent] = []
+    async for ev in wf.run("test high reset limit", stream=True):
+        events.append(ev)
+
+    output_event = next((e for e in events if e.type == "output"), None)
+    assert manager.replan_calls == 299
+    assert output_event is not None and isinstance(output_event.data, AgentResponseUpdate)
+    assert output_event.data.text == "Workflow terminated due to reaching maximum reset count."
 
 
 # endregion
