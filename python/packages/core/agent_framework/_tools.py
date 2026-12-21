@@ -1562,11 +1562,16 @@ class FunctionTool(SerializationMixin):
         """Require a replacement approval when middleware changes approved arguments."""
         if context is None:
             return
-        if approval_visible_arguments is None:
-            return
         approved_token = context.metadata.get(_APPROVED_ARGUMENTS_CONTEXT_KEY)
         if approved_token is None:
             return
+        if approval_visible_arguments is None:
+            from ._middleware import MiddlewareFailure
+
+            raise MiddlewareFailure(
+                "Function arguments cannot be verified against the approved call "
+                "because they are not a mapping or model."
+            )
         if _argument_authority_token(dict(approval_visible_arguments), boundary="approval") != approved_token:
             raise _FunctionArgumentsChangedAfterApproval(approval_visible_arguments)
 
